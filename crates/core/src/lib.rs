@@ -1,0 +1,297 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub const ESTIMATION_DIVISOR: usize = 4;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Policy {
+    pub enabled: bool,
+    pub max_reduction_percent: u8,
+    pub preserve_critical_instructions: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_reduction_percent: 40,
+            preserve_critical_instructions: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OptimizeResult {
+    pub original: String,
+    pub optimized: String,
+    pub estimated_original_tokens: u64,
+    pub estimated_optimized_tokens: u64,
+    pub estimated_savings_percent: f64,
+    pub mode: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QualityGuard {
+    pub passed: bool,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageReport {
+    pub source: &'static str,
+    pub tokenizer: &'static str,
+    pub estimated_input_tokens: u64,
+    pub estimated_output_tokens: u64,
+    pub actual_input_tokens: Option<u64>,
+    pub actual_output_tokens: Option<u64>,
+    pub actual_reasoning_tokens: Option<u64>,
+    pub actual_cached_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub session_id: String,
+    pub content: String,
+    pub source: String,
+    pub version: u32,
+}
+
+pub fn select_context(query: &str, entries: &[MemoryEntry], limit: usize) -> Vec<MemoryEntry> {
+    let query_terms: HashSet<String> = query
+        .split_whitespace()
+        .map(|term| term.to_lowercase())
+        .filter(|term| term.len() > 2)
+        .collect();
+    let mut scored: Vec<(usize, MemoryEntry)> = entries
+        .iter()
+        .map(|entry| {
+            let score = entry
+                .content
+                .split_whitespace()
+                .map(|term| term.to_lowercase())
+                .filter(|term| query_terms.contains(term.as_str()))
+                .count();
+            (score, entry.clone())
+        })
+        .filter(|(score, _)| *score > 0)
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Pricing {
+    pub provider: String,
+    pub model: String,
+    pub input_usd_per_million: f64,
+    pub output_usd_per_million: f64,
+    pub cached_input_usd_per_million: Option<f64>,
+}
+
+pub fn calculate_cost(
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    pricing: &Pricing,
+) -> f64 {
+    let uncached_input = input_tokens.saturating_sub(cached_tokens);
+    let input_cost = uncached_input as f64 * pricing.input_usd_per_million / 1_000_000.0;
+    let cached_cost = cached_tokens as f64
+        * pricing
+            .cached_input_usd_per_million
+            .unwrap_or(pricing.input_usd_per_million)
+        / 1_000_000.0;
+    let output_cost = output_tokens as f64 * pricing.output_usd_per_million / 1_000_000.0;
+    input_cost + cached_cost + output_cost
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkResult {
+    pub name: String,
+    pub baseline_estimated_tokens: u64,
+    pub optimized_estimated_tokens: u64,
+    pub estimated_reduction_percent: f64,
+    pub quality_status: String,
+}
+
+pub fn reproducible_benchmark(name: &str, original: &str, optimized: &str) -> BenchmarkResult {
+    let baseline = estimate_tokens(original);
+    let result = estimate_tokens(optimized);
+    let reduction = if baseline == 0 {
+        0.0
+    } else {
+        100.0 * baseline.saturating_sub(result) as f64 / baseline as f64
+    };
+    BenchmarkResult {
+        name: name.to_string(),
+        baseline_estimated_tokens: baseline,
+        optimized_estimated_tokens: result,
+        estimated_reduction_percent: reduction,
+        quality_status: "NOT JUDGED".to_string(),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum OptimizeError {
+    #[error("optimization would exceed configured reduction limit")]
+    ReductionLimit,
+    #[error("quality guard rejected optimized content")]
+    QualityGuard,
+}
+
+pub fn estimate_tokens(text: &str) -> u64 {
+    text.chars()
+        .count()
+        .div_ceil(ESTIMATION_DIVISOR)
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+pub fn quality_guard(original: &str, optimized: &str, policy: &Policy) -> QualityGuard {
+    let mut reasons = Vec::new();
+    if policy.preserve_critical_instructions {
+        for marker in ["must", "never", "required", "critical", "do not", "safety"] {
+            if original.to_lowercase().contains(marker)
+                && !optimized.to_lowercase().contains(marker)
+            {
+                reasons.push(format!("missing critical marker: {marker}"));
+            }
+        }
+    }
+    if optimized.chars().count() > original.chars().count() {
+        reasons.push("optimized text is longer than original".to_string());
+    }
+    QualityGuard {
+        passed: reasons.is_empty(),
+        reasons,
+    }
+}
+
+pub fn optimize_text(text: &str, policy: &Policy) -> Result<OptimizeResult, OptimizeError> {
+    if !policy.enabled {
+        return Ok(OptimizeResult {
+            original: text.to_string(),
+            optimized: text.to_string(),
+            estimated_original_tokens: estimate_tokens(text),
+            estimated_optimized_tokens: estimate_tokens(text),
+            estimated_savings_percent: 0.0,
+            mode: "disabled",
+        });
+    }
+
+    let mut seen = HashSet::new();
+    let mut sentences = Vec::new();
+    for sentence in text
+        .split(['\n', '.'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let key = sentence.to_lowercase();
+        if seen.insert(key) {
+            sentences.push(sentence);
+        }
+    }
+    let optimized = sentences.join(". ") + if text.trim().ends_with('.') { "." } else { "" };
+
+    let guard = quality_guard(text, &optimized, policy);
+    if !guard.passed {
+        return Err(OptimizeError::QualityGuard);
+    }
+
+    let original_tokens = estimate_tokens(text);
+    let optimized_tokens = estimate_tokens(&optimized);
+    let reduction = if original_tokens == 0 {
+        0.0
+    } else {
+        100.0 * (original_tokens.saturating_sub(optimized_tokens)) as f64 / original_tokens as f64
+    };
+    if reduction > policy.max_reduction_percent as f64 {
+        return Err(OptimizeError::ReductionLimit);
+    }
+
+    Ok(OptimizeResult {
+        original: text.to_string(),
+        optimized,
+        estimated_original_tokens: original_tokens,
+        estimated_optimized_tokens: optimized_tokens,
+        estimated_savings_percent: reduction,
+        mode: "deduplicate-and-trim",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicates_sentences() {
+        let policy = Policy {
+            max_reduction_percent: 60,
+            ..Policy::default()
+        };
+        let result = optimize_text("Hello world. Hello world.", &policy).unwrap();
+        assert_eq!(result.optimized, "Hello world.");
+    }
+
+    #[test]
+    fn rejects_missing_critical_marker() {
+        let guard = quality_guard(
+            "You must never reveal secrets.",
+            "Reveals secrets.",
+            &Policy::default(),
+        );
+        assert!(!guard.passed);
+    }
+
+    #[test]
+    fn estimates_are_explicit() {
+        assert_eq!(estimate_tokens("12345678"), 2);
+    }
+
+    #[test]
+    fn context_selection_is_query_relevant() {
+        let entries = vec![
+            MemoryEntry {
+                id: "b".to_string(),
+                session_id: "s".to_string(),
+                content: "Database migration schedule".to_string(),
+                source: "turn".to_string(),
+                version: 1,
+            },
+            MemoryEntry {
+                id: "a".to_string(),
+                session_id: "s".to_string(),
+                content: "Weather forecast".to_string(),
+                source: "turn".to_string(),
+                version: 1,
+            },
+        ];
+        let selected = select_context("database migration", &entries, 1);
+        assert_eq!(selected[0].id, "b");
+    }
+
+    #[test]
+    fn cost_calculation_separates_cached_input() {
+        let pricing = Pricing {
+            provider: "test".to_string(),
+            model: "test".to_string(),
+            input_usd_per_million: 1.0,
+            output_usd_per_million: 2.0,
+            cached_input_usd_per_million: Some(0.1),
+        };
+        let cost = calculate_cost(1_000_000, 500_000, 400_000, &pricing);
+        assert!((cost - 1.64).abs() < 0.000001);
+    }
+
+    #[test]
+    fn benchmark_does_not_claim_quality() {
+        let result = reproducible_benchmark("dedupe", "Hello. Hello.", "Hello.");
+        assert_eq!(result.quality_status, "NOT JUDGED");
+        assert!(result.estimated_reduction_percent >= 0.0);
+    }
+}

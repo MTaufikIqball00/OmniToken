@@ -1,0 +1,495 @@
+use axum::{
+    extract::State,
+    http::{HeaderMap, Method, Request, StatusCode},
+    middleware::{from_fn_with_state, Next},
+    routing::{get, post},
+    Json, Router,
+};
+use omnitoken_core::{optimize_text, reproducible_benchmark, Policy};
+use reqwest::Client;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, sync::Arc};
+use tokio::sync::Mutex;
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    services::ServeDir,
+};
+
+#[derive(Clone)]
+struct AppState {
+    db: Arc<Mutex<Connection>>,
+    http: Client,
+    api_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OptimizeRequest {
+    text: String,
+    #[serde(default)]
+    policy: Policy,
+}
+
+#[derive(Debug, Deserialize)]
+struct BenchmarkRequest {
+    name: String,
+    original: String,
+    optimized: String,
+}
+
+#[derive(Debug, Serialize)]
+struct Health {
+    status: &'static str,
+    version: &'static str,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct ChatRequest {
+    model: String,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone)]
+struct ChatMessage {
+    role: String,
+    content: serde_json::Value,
+}
+
+fn open_db() -> rusqlite::Result<Connection> {
+    let conn = Connection::open("omnitoken.db")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            estimated_input_tokens INTEGER NOT NULL,
+            estimated_output_tokens INTEGER NOT NULL,
+            actual_input_tokens INTEGER,
+            actual_output_tokens INTEGER,
+            actual_reasoning_tokens INTEGER,
+            actual_cached_tokens INTEGER,
+            cost_usd REAL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        );",
+    )?;
+    Ok(conn)
+}
+
+async fn require_api_key(
+    State(state): State<AppState>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let Some(expected) = state.api_key.as_deref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OMNITOKEN_API_KEY is not configured".to_string(),
+        ));
+    };
+    let presented = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    if presented != Some(expected) {
+        return Err((StatusCode::UNAUTHORIZED, "invalid API key".to_string()));
+    }
+    Ok(next.run(request).await)
+}
+
+async fn health() -> Json<Health> {
+    Json(Health {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+    })
+}
+
+async fn optimize(
+    State(state): State<AppState>,
+    Json(req): Json<OptimizeRequest>,
+) -> Result<Json<omnitoken_core::OptimizeResult>, (StatusCode, String)> {
+    let result = optimize_text(&req.text, &req.policy)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    state
+        .db
+        .lock()
+        .await
+        .execute(
+            "INSERT INTO usage(provider, model, estimated_input_tokens, estimated_output_tokens)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                "core",
+                "none",
+                result.estimated_original_tokens,
+                result.estimated_optimized_tokens
+            ],
+        )
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(result))
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut req): Json<ChatRequest>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    if req.messages.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "messages must not be empty".to_string(),
+        ));
+    }
+    for message in &mut req.messages {
+        if let Some(text) = message.content.as_str() {
+            let result = optimize_text(text, &Policy::default())
+                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+            message.content = serde_json::Value::String(result.optimized);
+        }
+    }
+
+    let key = std::env::var("OPENAI_API_KEY").map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "OPENAI_API_KEY is not configured".to_string(),
+        )
+    })?;
+    let base = std::env::var("OMNITOKEN_OPENAI_BASE_URL")
+        .unwrap_or_else(|_| "https://api.openai.com".to_string());
+    let mut upstream = state
+        .http
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&req)
+        .bearer_auth(key);
+    if let Some(org) = headers
+        .get("openai-organization")
+        .and_then(|value| value.to_str().ok())
+    {
+        upstream = upstream.header("OpenAI-Organization", org);
+    }
+    let response = upstream
+        .send()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+
+    if req.stream {
+        return Ok(axum::response::Response::builder()
+            .status(status)
+            .header("content-type", content_type)
+            .header("cache-control", "no-cache")
+            .body(axum::body::Body::from_stream(response.bytes_stream()))
+            .unwrap());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Some(usage) = json.get("usage") {
+            state
+                .db
+                .lock()
+                .await
+                .execute(
+                    "INSERT INTO usage(provider, model, estimated_input_tokens, estimated_output_tokens, actual_input_tokens, actual_output_tokens)
+                     VALUES (?1, ?2, 0, 0, ?3, ?4)",
+                    params![
+                        "openai",
+                        req.model,
+                        usage.get("prompt_tokens").and_then(|value| value.as_u64()).unwrap_or(0),
+                        usage.get("completion_tokens").and_then(|value| value.as_u64()).unwrap_or(0)
+                    ],
+                )
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        }
+    }
+    Ok(axum::response::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(bytes.into())
+        .unwrap())
+}
+
+async fn anthropic_messages(
+    State(state): State<AppState>,
+    Json(mut req): Json<serde_json::Value>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ANTHROPIC_API_KEY is not configured".to_string(),
+        )
+    })?;
+    let base = std::env::var("OMNITOKEN_ANTHROPIC_BASE_URL")
+        .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
+    if let Some(messages) = req
+        .get_mut("messages")
+        .and_then(|value| value.as_array_mut())
+    {
+        for message in messages {
+            if let Some(content) = message.get_mut("content") {
+                if let Some(text) = content.as_str() {
+                    let result = optimize_text(text, &Policy::default())
+                        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+                    *content = serde_json::Value::String(result.optimized);
+                }
+            }
+        }
+    }
+    let response = state
+        .http
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&req)
+        .send()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Some(usage) = json.get("usage") {
+            let model = req
+                .get("model")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            state
+                .db
+                .lock()
+                .await
+                .execute(
+                    "INSERT INTO usage(provider, model, estimated_input_tokens, estimated_output_tokens, actual_input_tokens, actual_output_tokens)
+                     VALUES (?1, ?2, 0, 0, ?3, ?4)",
+                    params![
+                        "anthropic",
+                        model,
+                        usage.get("input_tokens").and_then(|value| value.as_u64()).unwrap_or(0),
+                        usage.get("output_tokens").and_then(|value| value.as_u64()).unwrap_or(0)
+                    ],
+                )
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        }
+    }
+    Ok(axum::response::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(bytes.into())
+        .unwrap())
+}
+
+async fn gemini_generate(
+    State(state): State<AppState>,
+    Json(mut req): Json<serde_json::Value>,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    let key = std::env::var("GOOGLE_API_KEY").map_err(|_| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GOOGLE_API_KEY is not configured".to_string(),
+        )
+    })?;
+    let base = std::env::var("OMNITOKEN_GOOGLE_BASE_URL")
+        .unwrap_or_else(|_| "https://generativelanguage.googleapis.com".to_string());
+    let model = req
+        .get("model")
+        .and_then(|value| value.as_str())
+        .unwrap_or("gemini-2.0-flash")
+        .to_string();
+    if let Some(contents) = req
+        .get_mut("contents")
+        .and_then(|value| value.as_array_mut())
+    {
+        for content in contents {
+            if let Some(parts) = content
+                .get_mut("parts")
+                .and_then(|value| value.as_array_mut())
+            {
+                for part in parts {
+                    if let Some(text) = part.get("text").and_then(|value| value.as_str()) {
+                        let result = optimize_text(text, &Policy::default())
+                            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+                        *part = serde_json::json!({"text": result.optimized});
+                    }
+                }
+            }
+        }
+    }
+    req.as_object_mut().map(|object| object.remove("model"));
+    let response = state
+        .http
+        .post(format!("{base}/v1beta/models/{model}:generateContent"))
+        .header("x-goog-api-key", key)
+        .json(&req)
+        .send()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Some(usage) = json.get("usageMetadata") {
+            state
+                .db
+                .lock()
+                .await
+                .execute(
+                    "INSERT INTO usage(provider, model, estimated_input_tokens, estimated_output_tokens, actual_input_tokens, actual_output_tokens, actual_reasoning_tokens, actual_cached_tokens)
+                     VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6)",
+                    params![
+                        "google",
+                        model,
+                        usage.get("promptTokenCount").and_then(|value| value.as_u64()).unwrap_or(0),
+                        usage.get("candidatesTokenCount").and_then(|value| value.as_u64()).unwrap_or(0),
+                        usage.get("thoughtsTokenCount").and_then(|value| value.as_u64()).unwrap_or(0),
+                        usage.get("cachedContentTokenCount").and_then(|value| value.as_u64()).unwrap_or(0)
+                    ],
+                )
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        }
+    }
+    Ok(axum::response::Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(bytes.into())
+        .unwrap())
+}
+
+async fn stats(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let db = state.db.lock().await;
+    let mut statement = db
+        .prepare(
+            "SELECT provider, COUNT(*),
+             COALESCE(SUM(actual_input_tokens),0),
+             COALESCE(SUM(actual_output_tokens),0),
+             COALESCE(SUM(estimated_input_tokens),0),
+             COALESCE(SUM(estimated_output_tokens),0)
+             FROM usage GROUP BY provider",
+        )
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(serde_json::json!({
+                "provider": row.get::<_, String>(0)?,
+                "requests": row.get::<_, i64>(1)?,
+                "actual_input_tokens": row.get::<_, i64>(2)?,
+                "actual_output_tokens": row.get::<_, i64>(3)?,
+                "estimated_input_tokens": row.get::<_, i64>(4)?,
+                "estimated_output_tokens": row.get::<_, i64>(5)?
+            }))
+        })
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let mut providers = Vec::new();
+    for row in rows {
+        providers
+            .push(row.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?);
+    }
+    Ok(Json(serde_json::json!({"providers": providers})))
+}
+
+async fn pricing() -> Json<serde_json::Value> {
+    if let Ok(raw) = std::env::var("OMNITOKEN_PRICING_JSON") {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return Json(serde_json::json!({"status": "configured", "pricing": parsed}));
+        }
+    }
+    Json(serde_json::json!({
+        "status": "not_configured",
+        "message": "No provider pricing is hardcoded.",
+        "pricing": []
+    }))
+}
+
+async fn benchmark(Json(req): Json<BenchmarkRequest>) -> Json<omnitoken_core::BenchmarkResult> {
+    Json(reproducible_benchmark(
+        &req.name,
+        &req.original,
+        &req.optimized,
+    ))
+}
+
+async fn purge_usage(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let deleted = state
+        .db
+        .lock()
+        .await
+        .execute(
+            "DELETE FROM usage WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')",
+            [],
+        )
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "deleted_rows": deleted,
+        "retention_days": 30
+    })))
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter("omnitoken_gateway=info")
+        .init();
+    let state = AppState {
+        db: Arc::new(Mutex::new(open_db().expect("open SQLite database"))),
+        http: Client::new(),
+        api_key: std::env::var("OMNITOKEN_API_KEY").ok(),
+    };
+    let protected = Router::new()
+        .route("/v1/optimize", post(optimize))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1beta/generate", post(gemini_generate))
+        .route("/api/stats", get(stats))
+        .route("/api/pricing", get(pricing))
+        .route("/api/benchmark", post(benchmark))
+        .route("/api/usage/purge", post(purge_usage))
+        .layer(from_fn_with_state(state.clone(), require_api_key));
+    let app = Router::new()
+        .route("/health", get(health))
+        .merge(protected)
+        .fallback_service(ServeDir::new("dashboard"))
+        .with_state(state)
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list([
+                    "http://127.0.0.1:3000".parse().unwrap(),
+                    "http://localhost:3000".parse().unwrap(),
+                ]))
+                .allow_headers([
+                    axum::http::header::AUTHORIZATION,
+                    axum::http::header::CONTENT_TYPE,
+                ])
+                .allow_methods([Method::GET, Method::POST]),
+        );
+    let port = std::env::var("OMNITOKEN_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(8080);
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    tracing::info!("OmniToken listening on http://{}", address);
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .expect("bind port");
+    axum::serve(listener, app).await.expect("serve");
+}

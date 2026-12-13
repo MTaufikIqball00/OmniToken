@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OmniToken</title>
+  <style>
+    body { margin: 0; font-family: Inter, system-ui, sans-serif; background: #0b1020; color: #e7ecff; }
+    main { max-width: 980px; margin: 0 auto; padding: 32px 20px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+    .card { background: #141b31; border: 1px solid #293454; border-radius: 12px; padding: 18px; }
+    textarea { width: 100%; min-height: 120px; box-sizing: border-box; background: #0b1020; color: white; border: 1px solid #293454; }
+    button { background: #6f73ff; color: white; border: 0; border-radius: 8px; padding: 10px 14px; cursor: pointer; }
+    pre { white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>OmniToken</h1>
+    <p>Universal AI token optimization gateway</p>
+    <div class="grid">
+      <section class="card"><h2>Status</h2><pre id="status">Loading...</pre></section>
+      <section class="card"><h2>Usage</h2><pre id="stats">Loading...</pre></section>
+    </div>
+    <section class="card" style="margin-top:16px">
+      <h2>Optimize text</h2>
+      <textarea id="text" placeholder="Paste text to optimize"></textarea>
+      <button id="run">Optimize</button>
+      <pre id="result"></pre>
+    </section>
+  </main>
+  <script>
+    async function refresh() {
+      const health = await fetch('/health').then(r => r.json());
+      document.querySelector('#status').textContent = JSON.stringify(health, null, 2);
+      const stats = await fetch('/api/stats').then(r => r.json());
+      document.querySelector('#stats').textContent = JSON.stringify(stats, null, 2);
+    }
+    document.querySelector('#run').addEventListener('click', async () => {
+      const text = document.querySelector('#text').value;
+      const result = await fetch('/v1/optimize', {
+        method: 'POST',
+        headers: {'content-type': 'application/json'},
+        body: JSON.stringify({text})
+      }).then(r => r.json());
+      document.querySelector('#result').textContent = JSON.stringify(result, null, 2);
+      refresh();
+    });
+    refresh();
+  </script>
+</body>
+</html>
