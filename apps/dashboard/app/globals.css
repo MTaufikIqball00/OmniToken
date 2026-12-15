@@ -17,7 +17,11 @@ h1 { font-size:32px; margin-bottom:0; }
 textarea { width:100%; min-height:130px; resize:vertical; background:#090d18; color:white; border:1px solid #303958; border-radius:8px; padding:12px; }
 input { width:100%; margin-bottom:10px; background:#090d18; color:white; border:1px solid #303958; border-radius:8px; padding:10px 12px; }
 button { margin-top:10px; border:0; border-radius:8px; background:#6975cf; color:white; padding:10px 14px; cursor:pointer; }
+button.secondary { background:#263150; }
 button:disabled { opacity:.5; cursor:not-allowed; }
+.actions { display:flex; gap:10px; flex-wrap:wrap; }
+.field-label { display:block; font-size:13px; color:#9aa7d9; margin-bottom:6px; }
+.error-banner { background:#351923; border:1px solid #8a354d; color:#ffb4c4; border-radius:10px; padding:12px 14px; margin-bottom:16px; }
 pre { overflow:auto; background:#090d18; border-radius:8px; padding:12px; }
 table { width:100%; border-collapse:collapse; }
 th,td { text-align:left; padding:10px 8px; border-bottom:1px solid #252d43; }
