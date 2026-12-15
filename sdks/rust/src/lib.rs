@@ -159,4 +159,22 @@ mod tests {
         let client = OmniTokenClient::new("http://127.0.0.1:8080/");
         assert_eq!(client.base_url, "http://127.0.0.1:8080");
     }
+
+    #[test]
+    fn builder_sets_api_key_and_timeout() {
+        let client = OmniTokenClient::new("http://127.0.0.1:8080///")
+            .with_api_key("my-secret")
+            .with_timeout(Duration::from_secs(15))
+            .unwrap();
+        assert_eq!(client.base_url, "http://127.0.0.1:8080");
+        assert_eq!(client.api_key.as_deref(), Some("my-secret"));
+    }
+
+    #[test]
+    fn policy_defaults_match_core_contract() {
+        let policy = Policy::default();
+        assert!(policy.enabled);
+        assert_eq!(policy.max_reduction_percent, 40);
+        assert!(policy.preserve_critical_instructions);
+    }
 }
