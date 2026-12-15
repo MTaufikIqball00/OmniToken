@@ -167,12 +167,35 @@ pub fn estimate_tokens(text: &str) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+fn contains_marker(haystack_lower: &str, marker: &str) -> bool {
+    let mut search_from = 0;
+    while let Some(rel_idx) = haystack_lower[search_from..].find(marker) {
+        let start = search_from + rel_idx;
+        let end = start + marker.len();
+        let before_ok = haystack_lower[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = start + marker.len();
+    }
+    false
+}
+
 pub fn quality_guard(original: &str, optimized: &str, policy: &Policy) -> QualityGuard {
     let mut reasons = Vec::new();
     if policy.preserve_critical_instructions {
+        let original_lower = original.to_lowercase();
+        let optimized_lower = optimized.to_lowercase();
         for marker in ["must", "never", "required", "critical", "do not", "safety"] {
-            if original.to_lowercase().contains(marker)
-                && !optimized.to_lowercase().contains(marker)
+            if contains_marker(&original_lower, marker)
+                && !contains_marker(&optimized_lower, marker)
             {
                 reasons.push(format!("missing critical marker: {marker}"));
             }
