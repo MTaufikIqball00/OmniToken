@@ -428,23 +428,37 @@ async fn anthropic_messages(
     build_response(status, &content_type, bytes.into(), false)
 }
 
+fn is_valid_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && !model.contains("..")
+        && model
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 async fn gemini_generate(
     State(state): State<AppState>,
     Json(mut req): Json<serde_json::Value>,
-) -> Result<axum::response::Response, (StatusCode, String)> {
-    let key = std::env::var("GOOGLE_API_KEY").map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "GOOGLE_API_KEY is not configured".to_string(),
-        )
-    })?;
-    let base = std::env::var("OMNITOKEN_GOOGLE_BASE_URL")
-        .unwrap_or_else(|_| "https://generativelanguage.googleapis.com".to_string());
+) -> Result<axum::response::Response, ApiError> {
     let model = req
         .get("model")
         .and_then(|value| value.as_str())
         .unwrap_or("gemini-2.0-flash")
         .to_string();
+    if !is_valid_model_id(&model) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid Gemini model identifier",
+        ));
+    }
+    let key = require_non_empty_env("GOOGLE_API_KEY")?;
+    let base = upstream_base_url(
+        "OMNITOKEN_GOOGLE_BASE_URL",
+        "https://generativelanguage.googleapis.com",
+    );
+    let policy = Policy::default();
+    let mut estimated_input_tokens: u64 = 0;
     if let Some(contents) = req
         .get_mut("contents")
         .and_then(|value| value.as_array_mut())
@@ -456,15 +470,23 @@ async fn gemini_generate(
             {
                 for part in parts {
                     if let Some(text) = part.get("text").and_then(|value| value.as_str()) {
-                        let result = optimize_text(text, &Policy::default())
-                            .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
-                        *part = serde_json::json!({"text": result.optimized});
+                        let result = optimize_text_or_fallback(text, &policy);
+                        estimated_input_tokens =
+                            estimated_input_tokens.saturating_add(result.estimated_optimized_tokens);
+                        if let Some(obj) = part.as_object_mut() {
+                            obj.insert(
+                                "text".to_string(),
+                                serde_json::Value::String(result.optimized),
+                            );
+                        }
                     }
                 }
             }
         }
     }
-    req.as_object_mut().map(|object| object.remove("model"));
+    if let Some(object) = req.as_object_mut() {
+        object.remove("model");
+    }
     let response = state
         .http
         .post(format!("{base}/v1beta/models/{model}:generateContent"))
@@ -472,13 +494,19 @@ async fn gemini_generate(
         .json(&req)
         .send()
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::BAD_GATEWAY, error.to_string()))?;
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
     let bytes = response
         .bytes()
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::BAD_GATEWAY, error.to_string()))?;
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         if let Some(usage) = json.get("usageMetadata") {
             state
@@ -487,24 +515,21 @@ async fn gemini_generate(
                 .await
                 .execute(
                     "INSERT INTO usage(provider, model, estimated_input_tokens, estimated_output_tokens, actual_input_tokens, actual_output_tokens, actual_reasoning_tokens, actual_cached_tokens)
-                     VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6)",
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)",
                     params![
                         "google",
                         model,
+                        estimated_input_tokens,
                         usage.get("promptTokenCount").and_then(|value| value.as_u64()).unwrap_or(0),
                         usage.get("candidatesTokenCount").and_then(|value| value.as_u64()).unwrap_or(0),
                         usage.get("thoughtsTokenCount").and_then(|value| value.as_u64()).unwrap_or(0),
                         usage.get("cachedContentTokenCount").and_then(|value| value.as_u64()).unwrap_or(0)
                     ],
                 )
-                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+                .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         }
     }
-    Ok(axum::response::Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(bytes.into())
-        .unwrap())
+    build_response(status, &content_type, bytes.into(), false)
 }
 
 async fn stats(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
