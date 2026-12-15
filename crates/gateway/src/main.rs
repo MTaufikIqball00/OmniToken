@@ -862,4 +862,54 @@ mod tests {
         let purge_body = response_json(purge_res).await;
         assert_eq!(purge_body["retention_days"], 30);
     }
+
+    #[tokio::test]
+    async fn validates_openai_empty_messages_and_gemini_model_id() {
+        let app = test_app(Some("test-key"));
+        let empty_chat = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/chat/completions")
+                    .header("authorization", "Bearer test-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"model":"gpt-4o-mini","messages":[]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_chat.status(), StatusCode::BAD_REQUEST);
+
+        let bad_gemini = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1beta/generate")
+                    .header("authorization", "Bearer test-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"model":"../../evil?key=x","contents":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_gemini.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(bad_gemini).await;
+        assert!(body["error"].as_str().unwrap().contains("invalid Gemini model"));
+    }
+
+    #[test]
+    fn constant_time_eq_and_model_validator_work_correctly() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"short"));
+
+        assert!(is_valid_model_id("gemini-2.0-flash"));
+        assert!(is_valid_model_id("gemini-2.5-pro_exp.1"));
+        assert!(!is_valid_model_id(""));
+        assert!(!is_valid_model_id("../etc/passwd"));
+        assert!(!is_valid_model_id("gemini/evil"));
+    }
 }
