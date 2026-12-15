@@ -458,4 +458,29 @@ mod tests {
             .iter()
             .any(|r| r.contains("longer than original")));
     }
+
+    #[test]
+    fn select_context_handles_punctuation_and_limit_zero() {
+        let entries = vec![
+            MemoryEntry {
+                id: "z".to_string(),
+                session_id: "s".to_string(),
+                content: "Database, migration! completed.".to_string(),
+                source: "turn".to_string(),
+                version: 1,
+            },
+            MemoryEntry {
+                id: "a".to_string(),
+                session_id: "s".to_string(),
+                content: "Database migration.".to_string(),
+                source: "turn".to_string(),
+                version: 1,
+            },
+        ];
+        assert!(select_context("database", &entries, 0).is_empty());
+        let selected = select_context("database, migration?", &entries, 2);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].id, "a");
+        assert_eq!(selected[1].id, "z");
+    }
 }
