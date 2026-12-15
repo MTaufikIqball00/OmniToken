@@ -54,3 +54,19 @@ class OmniTokenClient:
             "/v1/optimize",
             {"text": text, "policy": merged_policy},
         )
+
+    def stats(self):
+        return self._request("GET", "/api/stats")
+
+    def pricing(self):
+        return self._request("GET", "/api/pricing")
+
+    def benchmark(self, name, original, optimized):
+        return self._request(
+            "POST",
+            "/api/benchmark",
+            {"name": name, "original": original, "optimized": optimized},
+        )
+
+    def purge_usage(self):
+        return self._request("POST", "/api/usage/purge")
