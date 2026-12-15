@@ -96,6 +96,12 @@ fn open_db(path: &str) -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+fn api_error(status: StatusCode, message: impl Into<String>) -> ApiError {
+    (status, Json(serde_json::json!({ "error": message.into() })))
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -111,15 +117,15 @@ async fn require_api_key(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
     next: Next,
-) -> Result<axum::response::Response, (StatusCode, String)> {
+) -> Result<axum::response::Response, ApiError> {
     let Some(expected) = state
         .api_key
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     else {
-        return Err((
+        return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "OMNITOKEN_API_KEY is not configured".to_string(),
+            "OMNITOKEN_API_KEY is not configured",
         ));
     };
     let presented = request
@@ -131,7 +137,7 @@ async fn require_api_key(
         Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => {
             Ok(next.run(request).await)
         }
-        _ => Err((StatusCode::UNAUTHORIZED, "invalid API key".to_string())),
+        _ => Err(api_error(StatusCode::UNAUTHORIZED, "invalid API key")),
     }
 }
 
@@ -145,9 +151,9 @@ async fn health() -> Json<Health> {
 async fn optimize(
     State(state): State<AppState>,
     Json(req): Json<OptimizeRequest>,
-) -> Result<Json<omnitoken_core::OptimizeResult>, (StatusCode, String)> {
-    let result = optimize_text(&req.text, &req.policy)
-        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+) -> Result<Json<omnitoken_core::OptimizeResult>, ApiError> {
+    let result =
+        optimize_text(&req.text, &req.policy).map_err(|error| api_error(StatusCode::BAD_REQUEST, error.to_string()))?;
     state
         .db
         .lock()
@@ -162,7 +168,7 @@ async fn optimize(
                 result.estimated_optimized_tokens
             ],
         )
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     Ok(Json(result))
 }
 
@@ -406,9 +412,7 @@ async fn gemini_generate(
         .unwrap())
 }
 
-async fn stats(
-    State(state): State<AppState>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn stats(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let db = state.db.lock().await;
     let mut statement = db
         .prepare(
@@ -419,7 +423,7 @@ async fn stats(
              COALESCE(SUM(estimated_output_tokens),0)
              FROM usage GROUP BY provider",
         )
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let rows = statement
         .query_map([], |row| {
             Ok(serde_json::json!({
@@ -431,11 +435,10 @@ async fn stats(
                 "estimated_output_tokens": row.get::<_, i64>(5)?
             }))
         })
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let mut providers = Vec::new();
     for row in rows {
-        providers
-            .push(row.map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?);
+        providers.push(row.map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?);
     }
     Ok(Json(serde_json::json!({"providers": providers})))
 }
@@ -461,9 +464,7 @@ async fn benchmark(Json(req): Json<BenchmarkRequest>) -> Json<omnitoken_core::Be
     ))
 }
 
-async fn purge_usage(
-    State(state): State<AppState>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn purge_usage(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
     let deleted = state
         .db
         .lock()
@@ -472,7 +473,7 @@ async fn purge_usage(
             "DELETE FROM usage WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')",
             [],
         )
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     Ok(Json(serde_json::json!({
         "deleted_rows": deleted,
         "retention_days": 30
