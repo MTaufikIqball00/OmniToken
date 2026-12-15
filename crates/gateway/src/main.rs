@@ -600,6 +600,37 @@ async fn purge_usage(State(state): State<AppState>) -> Result<Json<serde_json::V
     })))
 }
 
+fn build_cors_layer() -> CorsLayer {
+    let dashboard_port = std::env::var("OMNITOKEN_DASHBOARD_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(3000);
+    let mut origins: Vec<axum::http::HeaderValue> = vec![
+        format!("http://127.0.0.1:{dashboard_port}")
+            .parse()
+            .expect("valid loopback origin"),
+        format!("http://localhost:{dashboard_port}")
+            .parse()
+            .expect("valid localhost origin"),
+    ];
+    if let Ok(extra) = std::env::var("OMNITOKEN_CORS_ORIGINS") {
+        for raw in extra.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(header) = raw.parse::<axum::http::HeaderValue>() {
+                if !origins.contains(&header) {
+                    origins.push(header);
+                }
+            }
+        }
+    }
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+        ])
+        .allow_methods([Method::GET, Method::POST])
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -631,18 +662,7 @@ async fn main() {
         .merge(protected)
         .fallback_service(ServeDir::new("dashboard"))
         .with_state(state)
-        .layer(
-            CorsLayer::new()
-                .allow_origin(AllowOrigin::list([
-                    "http://127.0.0.1:3000".parse().unwrap(),
-                    "http://localhost:3000".parse().unwrap(),
-                ]))
-                .allow_headers([
-                    axum::http::header::AUTHORIZATION,
-                    axum::http::header::CONTENT_TYPE,
-                ])
-                .allow_methods([Method::GET, Method::POST]),
-        );
+        .layer(build_cors_layer());
     let port = std::env::var("OMNITOKEN_PORT")
         .ok()
         .and_then(|value| value.parse().ok())
