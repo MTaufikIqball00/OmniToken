@@ -8,15 +8,32 @@ import os
 GATEWAY = "http://127.0.0.1:8080"
 
 
+def _headers(with_json=False):
+    headers = {}
+    if with_json:
+        headers["Content-Type"] = "application/json"
+    api_key = os.environ.get("OMNITOKEN_API_KEY", "").strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def get(path):
+    request = urllib.request.Request(
+        GATEWAY + path,
+        headers=_headers(with_json=False),
+        method="GET",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
 def post(path, payload):
     request = urllib.request.Request(
         GATEWAY + path,
         data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            **({"Authorization": "Bearer " + os.environ["OMNITOKEN_API_KEY"]}
-               if os.environ.get("OMNITOKEN_API_KEY") else {}),
-        },
+        headers=_headers(with_json=True),
+        method="POST",
     )
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.load(response)
@@ -91,7 +108,7 @@ def handle(request):
                     "method": "characters_div_4",
                 })
             elif name == "get_optimization_statistics":
-                result = tool_result(post("/api/stats", {}))
+                result = tool_result(get("/api/stats"))
             else:
                 result = {"content": [{"type": "text", "text": "Unknown tool"}], "isError": True}
         except Exception as exc:
