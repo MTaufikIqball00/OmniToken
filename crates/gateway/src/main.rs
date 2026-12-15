@@ -59,10 +59,12 @@ struct ChatMessage {
     content: serde_json::Value,
 }
 
-fn open_db() -> rusqlite::Result<Connection> {
-    let conn = Connection::open("omnitoken.db")?;
+fn open_db(path: &str) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS usage (
+        "PRAGMA journal_mode = WAL;
+         PRAGMA busy_timeout = 5000;
+         CREATE TABLE IF NOT EXISTS usage (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             provider TEXT NOT NULL,
             model TEXT NOT NULL,
@@ -74,7 +76,9 @@ fn open_db() -> rusqlite::Result<Connection> {
             actual_cached_tokens INTEGER,
             cost_usd REAL,
             created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-        );",
+        );
+        CREATE INDEX IF NOT EXISTS idx_usage_provider ON usage(provider);
+        CREATE INDEX IF NOT EXISTS idx_usage_created_at ON usage(created_at);",
     )?;
     Ok(conn)
 }
@@ -467,8 +471,12 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter("omnitoken_gateway=info")
         .init();
+    let db_path = std::env::var("OMNITOKEN_DB_PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "omnitoken.db".to_string());
     let state = AppState {
-        db: Arc::new(Mutex::new(open_db().expect("open SQLite database"))),
+        db: Arc::new(Mutex::new(open_db(&db_path).expect("open SQLite database"))),
         http: Client::new(),
         api_key: std::env::var("OMNITOKEN_API_KEY")
             .ok()
