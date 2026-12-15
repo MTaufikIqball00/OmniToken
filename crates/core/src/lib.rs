@@ -505,4 +505,21 @@ mod tests {
         };
         assert_eq!(calculate_cost(1000, 1000, 0, &nan_pricing), 0.0);
     }
+
+    #[test]
+    fn policy_supports_partial_json_and_validates_bounds() {
+        let partial: Policy = serde_json::from_str(r#"{"max_reduction_percent": 65}"#).unwrap();
+        assert!(partial.enabled);
+        assert_eq!(partial.max_reduction_percent, 65);
+        assert!(partial.preserve_critical_instructions);
+
+        let invalid = Policy {
+            max_reduction_percent: 150,
+            ..Policy::default()
+        };
+        assert!(matches!(
+            optimize_text("Hello world.", &invalid),
+            Err(OptimizeError::InvalidPolicy(_))
+        ));
+    }
 }
