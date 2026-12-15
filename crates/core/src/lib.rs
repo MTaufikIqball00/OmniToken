@@ -445,4 +445,17 @@ mod tests {
         assert_eq!(passthrough.optimized, "Hello. Hello.");
         assert_eq!(passthrough.mode, "disabled");
     }
+
+    #[test]
+    fn quality_guard_respects_word_boundaries_and_length() {
+        let mustard_guard = quality_guard("Pass the mustard please.", "Pass it.", &Policy::default());
+        assert!(mustard_guard.passed);
+
+        let longer_guard = quality_guard("short", "much longer output", &Policy::default());
+        assert!(!longer_guard.passed);
+        assert!(longer_guard
+            .reasons
+            .iter()
+            .any(|r| r.contains("longer than original")));
+    }
 }
