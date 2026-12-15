@@ -280,6 +280,17 @@ pub fn optimize_text(text: &str, policy: &Policy) -> Result<OptimizeResult, Opti
         });
     }
 
+    if text.trim().is_empty() {
+        return Ok(OptimizeResult {
+            original: text.to_string(),
+            optimized: String::new(),
+            estimated_original_tokens: 0,
+            estimated_optimized_tokens: 0,
+            estimated_savings_percent: 0.0,
+            mode: "empty".to_string(),
+        });
+    }
+
     let mut seen = HashSet::new();
     let mut optimized_lines = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -521,5 +532,39 @@ mod tests {
             optimize_text("Hello world.", &invalid),
             Err(OptimizeError::InvalidPolicy(_))
         ));
+    }
+
+    #[test]
+    fn optimize_result_and_usage_report_roundtrip_json() {
+        let policy = Policy {
+            max_reduction_percent: 60,
+            ..Policy::default()
+        };
+        let result = optimize_text("Hello. Hello.", &policy).unwrap();
+        let json = serde_json::to_string(&result).unwrap();
+        let decoded: OptimizeResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, result);
+
+        let report = UsageReport {
+            source: "provider".to_string(),
+            tokenizer: "actual".to_string(),
+            estimated_input_tokens: 10,
+            estimated_output_tokens: 5,
+            actual_input_tokens: Some(12),
+            actual_output_tokens: Some(6),
+            actual_reasoning_tokens: None,
+            actual_cached_tokens: Some(4),
+        };
+        let report_json = serde_json::to_string(&report).unwrap();
+        let decoded_report: UsageReport = serde_json::from_str(&report_json).unwrap();
+        assert_eq!(decoded_report, report);
+
+        let tight = Policy {
+            max_reduction_percent: 10,
+            ..Policy::default()
+        };
+        let fallback = optimize_text_or_fallback("Hello. Hello.", &tight);
+        assert_eq!(fallback.optimized, "Hello. Hello.");
+        assert_eq!(fallback.mode, "fallback-original");
     }
 }
