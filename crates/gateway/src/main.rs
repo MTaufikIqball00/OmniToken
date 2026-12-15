@@ -631,11 +631,39 @@ fn build_cors_layer() -> CorsLayer {
         .allow_methods([Method::GET, Method::POST])
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::warn!("failed to install Ctrl+C handler: {err}");
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(err) => {
+                tracing::warn!("failed to install SIGTERM handler: {err}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("Shutdown signal received, draining connections");
+}
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter("omnitoken_gateway=info")
-        .init();
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("omnitoken_gateway=info"));
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
     let db_path = std::env::var("OMNITOKEN_DB_PATH")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -672,5 +700,8 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .expect("bind port");
-    axum::serve(listener, app).await.expect("serve");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("serve");
 }
