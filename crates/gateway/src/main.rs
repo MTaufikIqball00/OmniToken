@@ -321,16 +321,13 @@ async fn chat_completions(
 
 async fn anthropic_messages(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(mut req): Json<serde_json::Value>,
-) -> Result<axum::response::Response, (StatusCode, String)> {
-    let key = std::env::var("ANTHROPIC_API_KEY").map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ANTHROPIC_API_KEY is not configured".to_string(),
-        )
-    })?;
-    let base = std::env::var("OMNITOKEN_ANTHROPIC_BASE_URL")
-        .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
+) -> Result<axum::response::Response, ApiError> {
+    let key = require_non_empty_env("ANTHROPIC_API_KEY")?;
+    let base = upstream_base_url("OMNITOKEN_ANTHROPIC_BASE_URL", "https://api.anthropic.com");
+    let policy = Policy::default();
+    let mut estimated_input_tokens: u64 = 0;
     if let Some(messages) = req
         .get_mut("messages")
         .and_then(|value| value.as_array_mut())
@@ -338,28 +335,67 @@ async fn anthropic_messages(
         for message in messages {
             if let Some(content) = message.get_mut("content") {
                 if let Some(text) = content.as_str() {
-                    let result = optimize_text(text, &Policy::default())
-                        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+                    let result = optimize_text_or_fallback(text, &policy);
+                    estimated_input_tokens =
+                        estimated_input_tokens.saturating_add(result.estimated_optimized_tokens);
                     *content = serde_json::Value::String(result.optimized);
+                } else if let Some(blocks) = content.as_array_mut() {
+                    for block in blocks {
+                        if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                            if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                                let result = optimize_text_or_fallback(text, &policy);
+                                estimated_input_tokens = estimated_input_tokens
+                                    .saturating_add(result.estimated_optimized_tokens);
+                                if let Some(obj) = block.as_object_mut() {
+                                    obj.insert(
+                                        "text".to_string(),
+                                        serde_json::Value::String(result.optimized),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
+    let version = headers
+        .get("anthropic-version")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("2023-06-01");
+    let stream = req
+        .get("stream")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
     let response = state
         .http
         .post(format!("{base}/v1/messages"))
         .header("x-api-key", key)
-        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-version", version)
         .json(&req)
         .send()
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::BAD_GATEWAY, error.to_string()))?;
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    if stream {
+        return build_response(
+            status,
+            &content_type,
+            axum::body::Body::from_stream(response.bytes_stream()),
+            true,
+        );
+    }
     let bytes = response
         .bytes()
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::BAD_GATEWAY, error.to_string()))?;
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         if let Some(usage) = json.get("usage") {
             let model = req
@@ -367,28 +403,29 @@ async fn anthropic_messages(
                 .and_then(|value| value.as_str())
                 .unwrap_or("unknown")
                 .to_string();
+            let cached_tokens = usage
+                .get("cache_read_input_tokens")
+                .and_then(|value| value.as_u64());
             state
                 .db
                 .lock()
                 .await
                 .execute(
-                    "INSERT INTO usage(provider, model, estimated_input_tokens, estimated_output_tokens, actual_input_tokens, actual_output_tokens)
-                     VALUES (?1, ?2, 0, 0, ?3, ?4)",
+                    "INSERT INTO usage(provider, model, estimated_input_tokens, estimated_output_tokens, actual_input_tokens, actual_output_tokens, actual_cached_tokens)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
                     params![
                         "anthropic",
                         model,
+                        estimated_input_tokens,
                         usage.get("input_tokens").and_then(|value| value.as_u64()).unwrap_or(0),
-                        usage.get("output_tokens").and_then(|value| value.as_u64()).unwrap_or(0)
+                        usage.get("output_tokens").and_then(|value| value.as_u64()).unwrap_or(0),
+                        cached_tokens
                     ],
                 )
-                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+                .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         }
     }
-    Ok(axum::response::Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(bytes.into())
-        .unwrap())
+    build_response(status, &content_type, bytes.into(), false)
 }
 
 async fn gemini_generate(
