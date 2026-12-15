@@ -9,9 +9,14 @@
     main { max-width: 980px; margin: 0 auto; padding: 32px 20px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
     .card { background: #141b31; border: 1px solid #293454; border-radius: 12px; padding: 18px; }
-    textarea { width: 100%; min-height: 120px; box-sizing: border-box; background: #0b1020; color: white; border: 1px solid #293454; }
+    label { display: block; font-size: 13px; color: #9aa7d9; margin-bottom: 6px; }
+    input, textarea { width: 100%; box-sizing: border-box; background: #0b1020; color: white; border: 1px solid #293454; border-radius: 8px; padding: 10px; margin-bottom: 10px; }
+    textarea { min-height: 120px; }
+    .actions { display: flex; gap: 10px; }
     button { background: #6f73ff; color: white; border: 0; border-radius: 8px; padding: 10px 14px; cursor: pointer; }
-    pre { white-space: pre-wrap; }
+    button.secondary { background: #263150; }
+    pre { white-space: pre-wrap; word-break: break-word; }
+    .error { color: #ff9e9e; }
   </style>
 </head>
 <body>
@@ -20,31 +25,78 @@
     <p>Universal AI token optimization gateway</p>
     <div class="grid">
       <section class="card"><h2>Status</h2><pre id="status">Loading...</pre></section>
-      <section class="card"><h2>Usage</h2><pre id="stats">Loading...</pre></section>
+      <section class="card"><h2>Usage</h2><pre id="stats">Enter API key to load stats.</pre></section>
     </div>
     <section class="card" style="margin-top:16px">
       <h2>Optimize text</h2>
+      <label for="apiKey">OmniToken API key</label>
+      <input id="apiKey" type="password" placeholder="Enter OMNITOKEN_API_KEY">
+      <label for="text">Prompt or context</label>
       <textarea id="text" placeholder="Paste text to optimize"></textarea>
-      <button id="run">Optimize</button>
+      <div class="actions">
+        <button id="run" type="button">Optimize</button>
+        <button id="refresh" type="button" class="secondary">Refresh stats</button>
+      </div>
       <pre id="result"></pre>
     </section>
   </main>
   <script>
-    async function refresh() {
-      const health = await fetch('/health').then(r => r.json());
-      document.querySelector('#status').textContent = JSON.stringify(health, null, 2);
-      const stats = await fetch('/api/stats').then(r => r.json());
-      document.querySelector('#stats').textContent = JSON.stringify(stats, null, 2);
+    function authHeaders(withJson) {
+      const headers = {};
+      if (withJson) headers['content-type'] = 'application/json';
+      const key = document.querySelector('#apiKey').value.trim();
+      if (key) headers['authorization'] = 'Bearer ' + key;
+      return headers;
     }
+
+    async function readBody(response) {
+      const text = await response.text();
+      try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; }
+    }
+
+    async function refresh() {
+      const statusEl = document.querySelector('#status');
+      const statsEl = document.querySelector('#stats');
+      try {
+        const healthResp = await fetch('/health');
+        statusEl.textContent = await readBody(healthResp);
+      } catch (err) {
+        statusEl.textContent = 'Gateway unavailable: ' + err.message;
+        return;
+      }
+
+      const key = document.querySelector('#apiKey').value.trim();
+      if (!key) {
+        statsEl.textContent = 'Enter API key to load stats.';
+        return;
+      }
+      try {
+        const statsResp = await fetch('/api/stats', { headers: authHeaders(false) });
+        statsEl.textContent = await readBody(statsResp);
+      } catch (err) {
+        statsEl.textContent = 'Failed to load stats: ' + err.message;
+      }
+    }
+
+    document.querySelector('#refresh').addEventListener('click', refresh);
     document.querySelector('#run').addEventListener('click', async () => {
+      const resultEl = document.querySelector('#result');
       const text = document.querySelector('#text').value;
-      const result = await fetch('/v1/optimize', {
-        method: 'POST',
-        headers: {'content-type': 'application/json'},
-        body: JSON.stringify({text})
-      }).then(r => r.json());
-      document.querySelector('#result').textContent = JSON.stringify(result, null, 2);
-      refresh();
+      if (!text.trim()) {
+        resultEl.textContent = 'Please enter text to optimize.';
+        return;
+      }
+      try {
+        const response = await fetch('/v1/optimize', {
+          method: 'POST',
+          headers: authHeaders(true),
+          body: JSON.stringify({ text })
+        });
+        resultEl.textContent = await readBody(response);
+        if (response.ok) await refresh();
+      } catch (err) {
+        resultEl.textContent = 'Request failed: ' + err.message;
+      }
     });
     refresh();
   </script>
