@@ -5,7 +5,9 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use omnitoken_core::{optimize_text, reproducible_benchmark, Policy};
+use omnitoken_core::{
+    optimize_text, optimize_text_or_fallback, reproducible_benchmark, Policy,
+};
 use reqwest::Client;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -212,29 +214,42 @@ async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(mut req): Json<ChatRequest>,
-) -> Result<axum::response::Response, (StatusCode, String)> {
+) -> Result<axum::response::Response, ApiError> {
     if req.messages.is_empty() {
-        return Err((
+        return Err(api_error(
             StatusCode::BAD_REQUEST,
-            "messages must not be empty".to_string(),
+            "messages must not be empty",
         ));
     }
+    let policy = Policy::default();
+    let mut estimated_input_tokens: u64 = 0;
     for message in &mut req.messages {
         if let Some(text) = message.content.as_str() {
-            let result = optimize_text(text, &Policy::default())
-                .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+            let result = optimize_text_or_fallback(text, &policy);
+            estimated_input_tokens =
+                estimated_input_tokens.saturating_add(result.estimated_optimized_tokens);
             message.content = serde_json::Value::String(result.optimized);
+        } else if let Some(parts) = message.content.as_array_mut() {
+            for part in parts {
+                if part.get("type").and_then(|v| v.as_str()) == Some("text") {
+                    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                        let result = optimize_text_or_fallback(text, &policy);
+                        estimated_input_tokens = estimated_input_tokens
+                            .saturating_add(result.estimated_optimized_tokens);
+                        if let Some(obj) = part.as_object_mut() {
+                            obj.insert(
+                                "text".to_string(),
+                                serde_json::Value::String(result.optimized),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
-    let key = std::env::var("OPENAI_API_KEY").map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "OPENAI_API_KEY is not configured".to_string(),
-        )
-    })?;
-    let base = std::env::var("OMNITOKEN_OPENAI_BASE_URL")
-        .unwrap_or_else(|_| "https://api.openai.com".to_string());
+    let key = require_non_empty_env("OPENAI_API_KEY")?;
+    let base = upstream_base_url("OMNITOKEN_OPENAI_BASE_URL", "https://api.openai.com");
     let mut upstream = state
         .http
         .post(format!("{base}/v1/chat/completions"))
@@ -249,7 +264,7 @@ async fn chat_completions(
     let response = upstream
         .send()
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::BAD_GATEWAY, error.to_string()))?;
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = response
@@ -260,41 +275,48 @@ async fn chat_completions(
         .to_string();
 
     if req.stream {
-        return Ok(axum::response::Response::builder()
-            .status(status)
-            .header("content-type", content_type)
-            .header("cache-control", "no-cache")
-            .body(axum::body::Body::from_stream(response.bytes_stream()))
-            .unwrap());
+        return build_response(
+            status,
+            &content_type,
+            axum::body::Body::from_stream(response.bytes_stream()),
+            true,
+        );
     }
     let bytes = response
         .bytes()
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        .map_err(|error| api_error(StatusCode::BAD_GATEWAY, error.to_string()))?;
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         if let Some(usage) = json.get("usage") {
+            let cached_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64());
+            let reasoning_tokens = usage
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(|v| v.as_u64());
             state
                 .db
                 .lock()
                 .await
                 .execute(
-                    "INSERT INTO usage(provider, model, estimated_input_tokens, estimated_output_tokens, actual_input_tokens, actual_output_tokens)
-                     VALUES (?1, ?2, 0, 0, ?3, ?4)",
+                    "INSERT INTO usage(provider, model, estimated_input_tokens, estimated_output_tokens, actual_input_tokens, actual_output_tokens, actual_reasoning_tokens, actual_cached_tokens)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7)",
                     params![
                         "openai",
                         req.model,
+                        estimated_input_tokens,
                         usage.get("prompt_tokens").and_then(|value| value.as_u64()).unwrap_or(0),
-                        usage.get("completion_tokens").and_then(|value| value.as_u64()).unwrap_or(0)
+                        usage.get("completion_tokens").and_then(|value| value.as_u64()).unwrap_or(0),
+                        reasoning_tokens,
+                        cached_tokens
                     ],
                 )
-                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+                .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         }
     }
-    Ok(axum::response::Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(bytes.into())
-        .unwrap())
+    build_response(status, &content_type, bytes.into(), false)
 }
 
 async fn anthropic_messages(
