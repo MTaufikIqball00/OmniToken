@@ -483,4 +483,26 @@ mod tests {
         assert_eq!(selected[0].id, "a");
         assert_eq!(selected[1].id, "z");
     }
+
+    #[test]
+    fn calculate_cost_clamps_cached_tokens_and_sanitizes_rates() {
+        let pricing = Pricing {
+            provider: "test".to_string(),
+            model: "test".to_string(),
+            input_usd_per_million: 2.0,
+            output_usd_per_million: -5.0,
+            cached_input_usd_per_million: Some(0.5),
+        };
+        let cost = calculate_cost(1_000_000, 1_000_000, 2_000_000, &pricing);
+        assert!((cost - 0.5).abs() < 0.000001);
+
+        let nan_pricing = Pricing {
+            provider: "test".to_string(),
+            model: "test".to_string(),
+            input_usd_per_million: f64::NAN,
+            output_usd_per_million: f64::INFINITY,
+            cached_input_usd_per_million: None,
+        };
+        assert_eq!(calculate_cost(1000, 1000, 0, &nan_pricing), 0.0);
+    }
 }
