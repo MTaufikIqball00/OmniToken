@@ -20,14 +20,14 @@ impl Default for Policy {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OptimizeResult {
     pub original: String,
     pub optimized: String,
     pub estimated_original_tokens: u64,
     pub estimated_optimized_tokens: u64,
     pub estimated_savings_percent: f64,
-    pub mode: &'static str,
+    pub mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,10 +36,10 @@ pub struct QualityGuard {
     pub reasons: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UsageReport {
-    pub source: &'static str,
-    pub tokenizer: &'static str,
+    pub source: String,
+    pub tokenizer: String,
     pub estimated_input_tokens: u64,
     pub estimated_output_tokens: u64,
     pub actual_input_tokens: Option<u64>,
@@ -180,7 +180,7 @@ pub fn optimize_text(text: &str, policy: &Policy) -> Result<OptimizeResult, Opti
             estimated_original_tokens: estimate_tokens(text),
             estimated_optimized_tokens: estimate_tokens(text),
             estimated_savings_percent: 0.0,
-            mode: "disabled",
+            mode: "disabled".to_string(),
         });
     }
 
@@ -220,7 +220,7 @@ pub fn optimize_text(text: &str, policy: &Policy) -> Result<OptimizeResult, Opti
         estimated_original_tokens: original_tokens,
         estimated_optimized_tokens: optimized_tokens,
         estimated_savings_percent: reduction,
-        mode: "deduplicate-and-trim",
+        mode: "deduplicate-and-trim".to_string(),
     })
 }
 
