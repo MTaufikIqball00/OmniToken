@@ -9,13 +9,19 @@ This stdio server exposes tool-based optimization capabilities. MCP availability
 - `compress_context`
 - `get_optimization_statistics`
 
+## Environment variables
+
+- `OMNITOKEN_BASE_URL` (optional, overrides host/port; default `http://127.0.0.1:<OMNITOKEN_PORT>`)
+- `OMNITOKEN_PORT` (optional, default `8080`)
+- `OMNITOKEN_API_KEY` (required by the gateway for `analyze_prompt`, `compress_context`, and `get_optimization_statistics`)
+
 ## Start
 
 ```powershell
 python adapters/generic-mcp/omnitoken_mcp.py
 ```
 
-The server expects the OmniToken gateway at `http://127.0.0.1:8080`.
+The server expects the OmniToken gateway at `http://127.0.0.1:8080` unless `OMNITOKEN_BASE_URL` or `OMNITOKEN_PORT` is set.
 
 ## Codex 0.128.0
 
