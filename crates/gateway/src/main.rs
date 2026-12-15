@@ -79,12 +79,27 @@ fn open_db() -> rusqlite::Result<Connection> {
     Ok(conn)
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn require_api_key(
     State(state): State<AppState>,
     request: Request<axum::body::Body>,
     next: Next,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
-    let Some(expected) = state.api_key.as_deref() else {
+    let Some(expected) = state
+        .api_key
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "OMNITOKEN_API_KEY is not configured".to_string(),
@@ -95,10 +110,12 @@ async fn require_api_key(
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if presented != Some(expected) {
-        return Err((StatusCode::UNAUTHORIZED, "invalid API key".to_string()));
+    match presented {
+        Some(token) if constant_time_eq(token.as_bytes(), expected.as_bytes()) => {
+            Ok(next.run(request).await)
+        }
+        _ => Err((StatusCode::UNAUTHORIZED, "invalid API key".to_string())),
     }
-    Ok(next.run(request).await)
 }
 
 async fn health() -> Json<Health> {
@@ -453,7 +470,9 @@ async fn main() {
     let state = AppState {
         db: Arc::new(Mutex::new(open_db().expect("open SQLite database"))),
         http: Client::new(),
-        api_key: std::env::var("OMNITOKEN_API_KEY").ok(),
+        api_key: std::env::var("OMNITOKEN_API_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
     };
     let protected = Router::new()
         .route("/v1/optimize", post(optimize))
