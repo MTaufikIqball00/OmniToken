@@ -4,6 +4,7 @@ target/
 .next/
 dist/
 out/
+*.tsbuildinfo
 
 # Local databases & environment secrets
 *.db
