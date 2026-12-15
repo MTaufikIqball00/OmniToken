@@ -326,6 +326,23 @@ pub fn optimize_text(text: &str, policy: &Policy) -> Result<OptimizeResult, Opti
     })
 }
 
+pub fn optimize_text_or_fallback(text: &str, policy: &Policy) -> OptimizeResult {
+    match optimize_text(text, policy) {
+        Ok(result) => result,
+        Err(_) => {
+            let tokens = estimate_tokens(text);
+            OptimizeResult {
+                original: text.to_string(),
+                optimized: text.to_string(),
+                estimated_original_tokens: tokens,
+                estimated_optimized_tokens: tokens,
+                estimated_savings_percent: 0.0,
+                mode: "fallback-original".to_string(),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
