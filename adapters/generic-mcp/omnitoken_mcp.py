@@ -5,7 +5,12 @@ import urllib.request
 import os
 
 
-GATEWAY = "http://127.0.0.1:8080"
+def gateway_url():
+    base = os.environ.get("OMNITOKEN_BASE_URL", "").strip()
+    if base:
+        return base.rstrip("/")
+    port = os.environ.get("OMNITOKEN_PORT", "8080").strip() or "8080"
+    return f"http://127.0.0.1:{port}"
 
 
 def _headers(with_json=False):
@@ -20,7 +25,7 @@ def _headers(with_json=False):
 
 def get(path):
     request = urllib.request.Request(
-        GATEWAY + path,
+        gateway_url() + path,
         headers=_headers(with_json=False),
         method="GET",
     )
@@ -30,7 +35,7 @@ def get(path):
 
 def post(path, payload):
     request = urllib.request.Request(
-        GATEWAY + path,
+        gateway_url() + path,
         data=json.dumps(payload).encode("utf-8"),
         headers=_headers(with_json=True),
         method="POST",
@@ -80,9 +85,25 @@ def tool_result(payload):
 
 
 def handle(request):
+    if not isinstance(request, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
     method = request.get("method")
     params = request.get("params") or {}
+    has_id = "id" in request
     request_id = request.get("id")
+
+    if not isinstance(method, str) or not method:
+        if not has_id:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32600, "message": "Invalid Request: missing method"},
+        }
 
     if method == "initialize":
         result = {
@@ -90,18 +111,31 @@ def handle(request):
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "omnitoken-mcp", "version": "0.1.0"},
         }
-    elif method == "notifications/initialized":
+    elif method.startswith("notifications/"):
         return None
     elif method == "tools/list":
         result = {"tools": TOOLS}
     elif method == "tools/call":
+        if not isinstance(params, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "error": {"code": -32602, "message": "Invalid params"},
+            }
         name = params.get("name")
         arguments = params.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            arguments = {}
         try:
             if name in {"analyze_prompt", "compress_context"}:
-                result = tool_result(post("/v1/optimize", {"text": arguments.get("text", "")}))
+                text = arguments.get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("'text' argument must be a string")
+                result = tool_result(post("/v1/optimize", {"text": text}))
             elif name == "estimate_tokens":
                 text = arguments.get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("'text' argument must be a string")
                 result = tool_result({
                     "estimated_tokens": (len(text) + 3) // 4,
                     "source": "estimate",
@@ -116,8 +150,12 @@ def handle(request):
     elif method == "ping":
         result = {}
     else:
+        if not has_id:
+            return None
         return {"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Method not found"}}
 
+    if not has_id:
+        return None
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
