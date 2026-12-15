@@ -1,6 +1,24 @@
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Policy {
+    pub enabled: bool,
+    pub max_reduction_percent: u8,
+    pub preserve_critical_instructions: bool,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_reduction_percent: 40,
+            preserve_critical_instructions: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OptimizeResult {
     pub original: String,
     pub optimized: String,
@@ -19,9 +37,14 @@ pub struct OmniTokenClient {
 
 impl OmniTokenClient {
     pub fn new(base_url: impl Into<String>) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("build reqwest client");
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
+            http,
             api_key: None,
         }
     }
@@ -29,6 +52,22 @@ impl OmniTokenClient {
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(api_key.into());
         self
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Result<Self, reqwest::Error> {
+        self.http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(timeout)
+            .build()?;
+        Ok(self)
+    }
+
+    fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if let Some(key) = &self.api_key {
+            builder.bearer_auth(key)
+        } else {
+            builder
+        }
     }
 
     pub async fn health(&self) -> Result<serde_json::Value, reqwest::Error> {
@@ -42,20 +81,22 @@ impl OmniTokenClient {
     }
 
     pub async fn optimize(&self, text: &str) -> Result<OptimizeResult, reqwest::Error> {
-        let mut request = self
-            .http
-            .post(format!("{}/v1/optimize", self.base_url))
-            .json(&serde_json::json!({
-                "text": text,
-                "policy": {
-                    "enabled": true,
-                    "max_reduction_percent": 40,
-                    "preserve_critical_instructions": true
-                }
-            }));
-        if let Some(key) = &self.api_key {
-            request = request.bearer_auth(key);
-        }
+        self.optimize_with_policy(text, &Policy::default()).await
+    }
+
+    pub async fn optimize_with_policy(
+        &self,
+        text: &str,
+        policy: &Policy,
+    ) -> Result<OptimizeResult, reqwest::Error> {
+        let request = self.apply_auth(
+            self.http
+                .post(format!("{}/v1/optimize", self.base_url))
+                .json(&serde_json::json!({
+                    "text": text,
+                    "policy": policy
+                })),
+        );
         request.send().await?.error_for_status()?.json().await
     }
 }
