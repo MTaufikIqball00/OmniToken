@@ -9,7 +9,7 @@ use omnitoken_core::{optimize_text, reproducible_benchmark, Policy};
 use reqwest::Client;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
@@ -57,6 +57,19 @@ struct ChatRequest {
 struct ChatMessage {
     role: String,
     content: serde_json::Value,
+}
+
+fn build_http_client() -> Client {
+    let timeout_secs = std::env::var("OMNITOKEN_REQUEST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .unwrap_or(60);
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .expect("build HTTP client")
 }
 
 fn open_db(path: &str) -> rusqlite::Result<Connection> {
@@ -477,7 +490,7 @@ async fn main() {
         .unwrap_or_else(|| "omnitoken.db".to_string());
     let state = AppState {
         db: Arc::new(Mutex::new(open_db(&db_path).expect("open SQLite database"))),
-        http: Client::new(),
+        http: build_http_client(),
         api_key: std::env::var("OMNITOKEN_API_KEY")
             .ok()
             .filter(|value| !value.trim().is_empty()),
