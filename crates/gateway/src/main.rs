@@ -709,3 +709,71 @@ async fn main() {
         .await
         .expect("serve");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_app(api_key: Option<&str>) -> Router {
+        let state = AppState {
+            db: Arc::new(Mutex::new(open_db(":memory:").expect("open in-memory db"))),
+            http: build_http_client(),
+            api_key: api_key.map(str::to_string),
+        };
+        build_router(state)
+    }
+
+    async fn response_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_is_public_and_returns_ok() {
+        let app = test_app(None);
+        let response = app
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response_json(response).await;
+        assert_eq!(body["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn protected_route_rejects_missing_empty_and_wrong_api_keys() {
+        let unconfigured = test_app(Some("   "));
+        let res = unconfigured
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .header("authorization", "Bearer    ")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response_json(res).await;
+        assert!(body["error"].as_str().unwrap().contains("not configured"));
+
+        let app = test_app(Some("super-secret-key"));
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .header("authorization", "Bearer wrong-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let body = response_json(res).await;
+        assert_eq!(body["error"], "invalid API key");
+    }
+}
