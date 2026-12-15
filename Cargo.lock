@@ -775,12 +775,14 @@ name = "omnitoken-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "http-body-util",
  "omnitoken-core",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
