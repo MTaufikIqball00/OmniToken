@@ -102,6 +102,42 @@ fn api_error(status: StatusCode, message: impl Into<String>) -> ApiError {
     (status, Json(serde_json::json!({ "error": message.into() })))
 }
 
+fn require_non_empty_env(name: &str) -> Result<String, ApiError> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, format!("{name} is not configured")))
+}
+
+fn upstream_base_url(env_var: &str, default: &str) -> String {
+    std::env::var(env_var)
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn build_response(
+    status: StatusCode,
+    content_type: &str,
+    body: axum::body::Body,
+    no_cache: bool,
+) -> Result<axum::response::Response, ApiError> {
+    let mut builder = axum::response::Response::builder().status(status);
+    if let Ok(value) = axum::http::HeaderValue::from_str(content_type) {
+        builder = builder.header("content-type", value);
+    } else {
+        builder = builder.header("content-type", "application/json");
+    }
+    if no_cache {
+        builder = builder.header("cache-control", "no-cache");
+    }
+    builder
+        .body(body)
+        .map_err(|error| api_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
