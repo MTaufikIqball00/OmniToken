@@ -659,6 +659,25 @@ async fn shutdown_signal() {
     tracing::info!("Shutdown signal received, draining connections");
 }
 
+fn build_router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/v1/optimize", post(optimize))
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1beta/generate", post(gemini_generate))
+        .route("/api/stats", get(stats))
+        .route("/api/pricing", get(pricing))
+        .route("/api/benchmark", post(benchmark))
+        .route("/api/usage/purge", post(purge_usage))
+        .layer(from_fn_with_state(state.clone(), require_api_key));
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected)
+        .fallback_service(ServeDir::new("dashboard"))
+        .with_state(state)
+        .layer(build_cors_layer())
+}
+
 #[tokio::main]
 async fn main() {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -675,22 +694,7 @@ async fn main() {
             .ok()
             .filter(|value| !value.trim().is_empty()),
     };
-    let protected = Router::new()
-        .route("/v1/optimize", post(optimize))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/messages", post(anthropic_messages))
-        .route("/v1beta/generate", post(gemini_generate))
-        .route("/api/stats", get(stats))
-        .route("/api/pricing", get(pricing))
-        .route("/api/benchmark", post(benchmark))
-        .route("/api/usage/purge", post(purge_usage))
-        .layer(from_fn_with_state(state.clone(), require_api_key));
-    let app = Router::new()
-        .route("/health", get(health))
-        .merge(protected)
-        .fallback_service(ServeDir::new("dashboard"))
-        .with_state(state)
-        .layer(build_cors_layer());
+    let app = build_router(state);
     let port = std::env::var("OMNITOKEN_PORT")
         .ok()
         .and_then(|value| value.parse().ok())
