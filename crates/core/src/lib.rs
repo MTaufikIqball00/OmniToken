@@ -4,10 +4,23 @@ use std::collections::HashSet;
 pub const ESTIMATION_DIVISOR: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Policy {
     pub enabled: bool,
     pub max_reduction_percent: u8,
     pub preserve_critical_instructions: bool,
+}
+
+impl Policy {
+    pub fn validate(&self) -> Result<(), OptimizeError> {
+        if self.max_reduction_percent > 100 {
+            return Err(OptimizeError::InvalidPolicy(format!(
+                "max_reduction_percent must be between 0 and 100, got {}",
+                self.max_reduction_percent
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Policy {
@@ -136,12 +149,14 @@ pub fn reproducible_benchmark(name: &str, original: &str, optimized: &str) -> Be
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum OptimizeError {
     #[error("optimization would exceed configured reduction limit")]
     ReductionLimit,
     #[error("quality guard rejected optimized content")]
     QualityGuard,
+    #[error("invalid optimization policy: {0}")]
+    InvalidPolicy(String),
 }
 
 pub fn estimate_tokens(text: &str) -> u64 {
@@ -173,6 +188,7 @@ pub fn quality_guard(original: &str, optimized: &str, policy: &Policy) -> Qualit
 }
 
 pub fn optimize_text(text: &str, policy: &Policy) -> Result<OptimizeResult, OptimizeError> {
+    policy.validate()?;
     if !policy.enabled {
         return Ok(OptimizeResult {
             original: text.to_string(),
