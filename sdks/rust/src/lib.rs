@@ -99,6 +99,55 @@ impl OmniTokenClient {
         );
         request.send().await?.error_for_status()?.json().await
     }
+
+    pub async fn stats(&self) -> Result<serde_json::Value, reqwest::Error> {
+        self.apply_auth(self.http.get(format!("{}/api/stats", self.base_url)))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+    }
+
+    pub async fn pricing(&self) -> Result<serde_json::Value, reqwest::Error> {
+        self.apply_auth(self.http.get(format!("{}/api/pricing", self.base_url)))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+    }
+
+    pub async fn benchmark(
+        &self,
+        name: &str,
+        original: &str,
+        optimized: &str,
+    ) -> Result<serde_json::Value, reqwest::Error> {
+        self.apply_auth(
+            self.http
+                .post(format!("{}/api/benchmark", self.base_url))
+                .json(&serde_json::json!({
+                    "name": name,
+                    "original": original,
+                    "optimized": optimized
+                })),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+    }
+
+    pub async fn purge_usage(&self) -> Result<serde_json::Value, reqwest::Error> {
+        self.apply_auth(self.http.post(format!("{}/api/usage/purge", self.base_url)))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+    }
 }
 
 #[cfg(test)]
