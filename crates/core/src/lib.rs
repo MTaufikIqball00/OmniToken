@@ -117,20 +117,33 @@ pub struct Pricing {
     pub cached_input_usd_per_million: Option<f64>,
 }
 
+fn sanitize_rate(rate: f64) -> f64 {
+    if rate.is_finite() && rate > 0.0 {
+        rate
+    } else {
+        0.0
+    }
+}
+
 pub fn calculate_cost(
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
     pricing: &Pricing,
 ) -> f64 {
-    let uncached_input = input_tokens.saturating_sub(cached_tokens);
-    let input_cost = uncached_input as f64 * pricing.input_usd_per_million / 1_000_000.0;
-    let cached_cost = cached_tokens as f64
-        * pricing
+    let effective_cached = cached_tokens.min(input_tokens);
+    let uncached_input = input_tokens.saturating_sub(effective_cached);
+    let input_rate = sanitize_rate(pricing.input_usd_per_million);
+    let cached_rate = sanitize_rate(
+        pricing
             .cached_input_usd_per_million
-            .unwrap_or(pricing.input_usd_per_million)
-        / 1_000_000.0;
-    let output_cost = output_tokens as f64 * pricing.output_usd_per_million / 1_000_000.0;
+            .unwrap_or(pricing.input_usd_per_million),
+    );
+    let output_rate = sanitize_rate(pricing.output_usd_per_million);
+
+    let input_cost = uncached_input as f64 * input_rate / 1_000_000.0;
+    let cached_cost = effective_cached as f64 * cached_rate / 1_000_000.0;
+    let output_cost = output_tokens as f64 * output_rate / 1_000_000.0;
     input_cost + cached_cost + output_cost
 }
 
