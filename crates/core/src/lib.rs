@@ -70,19 +70,30 @@ pub struct MemoryEntry {
     pub version: u32,
 }
 
+fn normalize_term(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
 pub fn select_context(query: &str, entries: &[MemoryEntry], limit: usize) -> Vec<MemoryEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let query_terms: HashSet<String> = query
         .split_whitespace()
-        .map(|term| term.to_lowercase())
-        .filter(|term| term.len() > 2)
+        .map(normalize_term)
+        .filter(|term| term.chars().count() > 2)
         .collect();
+    if query_terms.is_empty() {
+        return Vec::new();
+    }
     let mut scored: Vec<(usize, MemoryEntry)> = entries
         .iter()
         .map(|entry| {
             let score = entry
                 .content
                 .split_whitespace()
-                .map(|term| term.to_lowercase())
+                .map(normalize_term)
                 .filter(|term| query_terms.contains(term.as_str()))
                 .count();
             (score, entry.clone())
