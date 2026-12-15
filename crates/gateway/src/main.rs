@@ -776,4 +776,90 @@ mod tests {
         let body = response_json(res).await;
         assert_eq!(body["error"], "invalid API key");
     }
+
+    #[tokio::test]
+    async fn optimize_records_usage_and_exposes_stats_benchmark_pricing_purge() {
+        let app = test_app(Some("test-key"));
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/optimize")
+                    .header("authorization", "Bearer test-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"text":"Hello world. Hello world.","policy":{"max_reduction_percent":60}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = response_json(res).await;
+        assert_eq!(body["optimized"], "Hello world.");
+
+        let stats_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .header("authorization", "Bearer test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_res.status(), StatusCode::OK);
+        let stats_body = response_json(stats_res).await;
+        assert_eq!(stats_body["providers"][0]["provider"], "core");
+        assert_eq!(stats_body["providers"][0]["requests"], 1);
+
+        let bench_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/benchmark")
+                    .header("authorization", "Bearer test-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"name":"sample","original":"Hello. Hello.","optimized":"Hello."}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bench_res.status(), StatusCode::OK);
+        let bench_body = response_json(bench_res).await;
+        assert_eq!(bench_body["quality_status"], "NOT JUDGED");
+
+        let pricing_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/pricing")
+                    .header("authorization", "Bearer test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pricing_res.status(), StatusCode::OK);
+
+        let purge_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/usage/purge")
+                    .header("authorization", "Bearer test-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(purge_res.status(), StatusCode::OK);
+        let purge_body = response_json(purge_res).await;
+        assert_eq!(purge_body["retention_days"], 30);
+    }
 }
