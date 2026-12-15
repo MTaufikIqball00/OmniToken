@@ -187,6 +187,39 @@ pub fn quality_guard(original: &str, optimized: &str, policy: &Policy) -> Qualit
     }
 }
 
+fn split_sentences(line: &str) -> Vec<&str> {
+    let mut sentences = Vec::new();
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if (ch == b'.' || ch == b'!' || ch == b'?')
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_whitespace()
+        {
+            let segment = line[start..=i].trim();
+            if !segment.is_empty() {
+                sentences.push(segment);
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    let tail = line[start..].trim();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    sentences
+}
+
 pub fn optimize_text(text: &str, policy: &Policy) -> Result<OptimizeResult, OptimizeError> {
     policy.validate()?;
     if !policy.enabled {
@@ -201,18 +234,24 @@ pub fn optimize_text(text: &str, policy: &Policy) -> Result<OptimizeResult, Opti
     }
 
     let mut seen = HashSet::new();
-    let mut sentences = Vec::new();
-    for sentence in text
-        .split(['\n', '.'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let key = sentence.to_lowercase();
-        if seen.insert(key) {
-            sentences.push(sentence);
+    let mut optimized_lines = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let mut kept_sentences = Vec::new();
+        for sentence in split_sentences(line) {
+            let key = sentence
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            if seen.insert(key) {
+                kept_sentences.push(sentence);
+            }
+        }
+        if !kept_sentences.is_empty() {
+            optimized_lines.push(kept_sentences.join(" "));
         }
     }
-    let optimized = sentences.join(". ") + if text.trim().ends_with('.') { "." } else { "" };
+    let optimized = optimized_lines.join("\n");
 
     let guard = quality_guard(text, &optimized, policy);
     if !guard.passed {
