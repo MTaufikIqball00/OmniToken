@@ -4,6 +4,12 @@ export interface Policy {
   preserve_critical_instructions: boolean;
 }
 
+export const DEFAULT_POLICY: Policy = {
+  enabled: true,
+  max_reduction_percent: 40,
+  preserve_critical_instructions: true,
+};
+
 export interface OptimizeResult {
   original: string;
   optimized: string;
@@ -14,10 +20,14 @@ export interface OptimizeResult {
 }
 
 export class OmniTokenClient {
+  private readonly baseUrl: string;
+
   constructor(
-    private baseUrl: string = "http://127.0.0.1:8080",
-    private apiKey?: string,
-  ) {}
+    baseUrl: string = "http://127.0.0.1:8080",
+    private readonly apiKey?: string,
+  ) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+  }
 
   private headers(): Record<string, string> {
     const headers: Record<string, string> = { "content-type": "application/json" };
@@ -26,22 +36,19 @@ export class OmniTokenClient {
   }
 
   async optimize(text: string, policy?: Partial<Policy>): Promise<OptimizeResult> {
+    const mergedPolicy: Policy = { ...DEFAULT_POLICY, ...policy };
     const response = await fetch(`${this.baseUrl}/v1/optimize`, {
       method: "POST",
       headers: this.headers(),
-      body: JSON.stringify({ text, policy: policy ?? {
-        enabled: true,
-        max_reduction_percent: 40,
-        preserve_critical_instructions: true
-      }})
+      body: JSON.stringify({ text, policy: mergedPolicy }),
     });
     if (!response.ok) throw new Error(`OmniToken optimize failed: ${response.status}`);
-    return await response.json() as OptimizeResult;
+    return (await response.json()) as OptimizeResult;
   }
 
-  async health(): Promise<{status: string; version: string}> {
+  async health(): Promise<{ status: string; version: string }> {
     const response = await fetch(`${this.baseUrl}/health`);
     if (!response.ok) throw new Error(`OmniToken health failed: ${response.status}`);
-    return await response.json();
+    return (await response.json()) as { status: string; version: string };
   }
 }
