@@ -413,4 +413,36 @@ mod tests {
         assert_eq!(result.quality_status, "NOT JUDGED");
         assert!(result.estimated_reduction_percent >= 0.0);
     }
+
+    #[test]
+    fn preserves_urls_decimals_and_multiline_prompts() {
+        let input = "Visit https://api.openai.com with pi 3.14\nCheck Cargo.toml too";
+        let result = optimize_text(input, &Policy::default()).unwrap();
+        assert_eq!(result.optimized, input);
+    }
+
+    #[test]
+    fn deduplicates_multiline_without_periods() {
+        let policy = Policy {
+            max_reduction_percent: 60,
+            ..Policy::default()
+        };
+        let result = optimize_text("Line one\nLine two\nLine one", &policy).unwrap();
+        assert_eq!(result.optimized, "Line one\nLine two");
+    }
+
+    #[test]
+    fn handles_empty_and_disabled_policy() {
+        let empty = optimize_text("   ", &Policy::default()).unwrap();
+        assert_eq!(empty.optimized, "");
+        assert_eq!(empty.estimated_savings_percent, 0.0);
+
+        let disabled = Policy {
+            enabled: false,
+            ..Policy::default()
+        };
+        let passthrough = optimize_text("Hello. Hello.", &disabled).unwrap();
+        assert_eq!(passthrough.optimized, "Hello. Hello.");
+        assert_eq!(passthrough.mode, "disabled");
+    }
 }
