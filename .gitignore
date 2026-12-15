@@ -1,3 +1,26 @@
+# Dependencies & build outputs
 node_modules/
 target/
 .next/
+dist/
+out/
+
+# Local databases & environment secrets
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+.env.*.local
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
